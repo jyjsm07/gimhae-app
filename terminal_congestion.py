@@ -1,12 +1,14 @@
 import os
 import datetime
 import requests
+import urllib3
 import xml.etree.ElementTree as ET
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 from dotenv import load_dotenv
 
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 load_dotenv()
 
 KST = datetime.timezone(datetime.timedelta(hours=9))
@@ -19,48 +21,59 @@ def get_today_kst():
 def get_api_key():
     try:
         if "AIRPORT_KEY" in st.secrets:
-            return st.secrets["AIRPORT_KEY"]
+            return str(st.secrets["AIRPORT_KEY"]).strip()
     except Exception:
         pass
-    return os.getenv("AIRPORT_KEY", "")
+    return os.getenv("AIRPORT_KEY", "").strip()
 
 
-@st.cache_data(ttl=600)
 def fetch_gimhae_realtime():
+    now_ts = datetime.datetime.now(KST).timestamp()
+    cached = st.session_state.get("gimhae_live_cache")
+    if cached and (now_ts - cached["ts"] < 600) and not cached["df"].empty:
+        return cached["df"], ""
+
     api_key = get_api_key()
     if not api_key:
-        return pd.DataFrame()
+        return pd.DataFrame(), "Secrets에 AIRPORT_KEY가 설정되지 않았습니다."
 
     url = "https://apis.data.go.kr/B551178/flight-status/info"
+    headers = {"User-Agent": "Mozilla/5.0"}
     rows = []
 
     try:
-        for page in range(1, 4):
+        for page in range(1, 5):
             params = {
                 "serviceKey": api_key,
                 "pageNo": page,
-                "numOfRows": 1000,
+                "numOfRows": 500,
             }
-            res = requests.get(url, params=params, timeout=15)
+            res = requests.get(url, params=params, headers=headers, timeout=15, verify=False)
             if res.status_code != 200:
-                break
+                return pd.DataFrame(), f"API 응답 코드 오류: {res.status_code}"
 
             root = ET.fromstring(res.text)
+            result_code = (root.findtext(".//resultCode") or "").strip()
+            if result_code and result_code != "00":
+                msg = (root.findtext(".//resultMsg") or "").strip()
+                return pd.DataFrame(), f"API 오류 ({result_code}): {msg}"
+
             items = root.findall(".//item")
             if not items:
                 break
 
             for item in items:
-                airport = item.findtext("airport", "")
-                io = item.findtext("io", "")
-                if airport == "PUS" and io == "O":
-                    std = item.findtext("std", "")
-                    etd = item.findtext("etd", "")
-                    line = item.findtext("line", "국내")
-                    rmk = item.findtext("rmkKor", "")
-                    airline = item.findtext("airlineKorean", "")
-                    fln = item.findtext("airFln", "")
-                    dest = item.findtext("arrivedKor", "")
+                airport = (item.findtext("airport") or "").strip()
+                boarding = (item.findtext("boardingKor") or "").strip()
+                io = (item.findtext("io") or "").strip()
+                if (airport == "PUS" or "김해" in boarding) and io == "O":
+                    std = (item.findtext("std") or "").strip()
+                    etd = (item.findtext("etd") or "").strip()
+                    line = (item.findtext("line") or "국내").strip()
+                    rmk = (item.findtext("rmkKor") or "").strip()
+                    airline = (item.findtext("airlineKorean") or "").strip()
+                    fln = (item.findtext("airFln") or "").strip()
+                    dest = (item.findtext("arrivedKor") or "").strip()
 
                     hour = int(std[:2]) if len(std) >= 2 and std[:2].isdigit() else -1
 
@@ -89,14 +102,18 @@ def fetch_gimhae_realtime():
                             "상태": rmk if rmk else "정상"
                         })
 
-            total_text = root.findtext(".//totalCount", "0")
+            total_text = (root.findtext(".//totalCount") or "0").strip()
             total_count = int(total_text) if total_text.isdigit() else 0
-            if page * 1000 >= total_count:
+            if page * 500 >= total_count:
                 break
 
-        return pd.DataFrame(rows)
-    except Exception:
-        return pd.DataFrame()
+        df = pd.DataFrame(rows)
+        if not df.empty:
+            st.session_state["gimhae_live_cache"] = {"ts": now_ts, "df": df}
+            return df, ""
+        return pd.DataFrame(), "김해공항(PUS) 출발편 데이터가 0건으로 조회되었습니다."
+    except Exception as e:
+        return pd.DataFrame(), f"연결 예외: {type(e).__name__}"
 
 
 def build_terminal_hourly_df(target_date):
@@ -116,7 +133,11 @@ def build_terminal_hourly_df(target_date):
         "국제선_편수": [0] * len(hours),
     })
 
-    realtime_df = fetch_gimhae_realtime() if target_date == get_today_kst() else pd.DataFrame()
+    if target_date == get_today_kst():
+        realtime_df, err_msg = fetch_gimhae_realtime()
+    else:
+        realtime_df, err_msg = pd.DataFrame(), ""
+
     is_live = not realtime_df.empty
 
     if is_live:
@@ -139,7 +160,7 @@ def build_terminal_hourly_df(target_date):
             df_result.at[idx, "국내선_혼잡도"] = dom_score
             df_result.at[idx, "국제선_혼잡도"] = intl_score
 
-    return df_result, realtime_df, is_live
+    return df_result, realtime_df, is_live, err_msg
 
 
 def classify_congestion(score):
@@ -154,7 +175,7 @@ def classify_congestion(score):
 
 
 def get_extra_minutes(target_date, target_hour, terminal):
-    df, _, _ = build_terminal_hourly_df(target_date)
+    df, _, _, _ = build_terminal_hourly_df(target_date)
     col = "국내선_혼잡도" if terminal == "국내선" else "국제선_혼잡도"
 
     row = df[df["hour"] == target_hour]
@@ -170,13 +191,15 @@ def get_extra_minutes(target_date, target_hour, terminal):
 def show_tab(target_date, target_hour, terminal):
     st.subheader("🏢 김해공항 터미널별(국내선 · 국제선) 혼잡도 분석")
 
-    df, realtime_df, is_live = build_terminal_hourly_df(target_date)
+    df, realtime_df, is_live, err_msg = build_terminal_hourly_df(target_date)
     extra_min, status, detail = get_extra_minutes(target_date, target_hour, terminal)
 
     if is_live:
         st.success(f"📡 **실시간 데이터 연동 중:** 오늘 김해공항 출발 항공편 총 **{len(realtime_df)}편**의 실제 운항·지연 데이터를 반영했습니다.")
     else:
         st.info(f"📅 **예약일 패턴 예측 모드:** {target_date.strftime('%Y-%m-%d')}({['월','화','수','목','금','토','일'][target_date.weekday()]}요일) 시간대별 김해공항 혼잡 패턴을 반영했습니다.")
+        if err_msg:
+            st.caption(f"실시간 연동 참고: {err_msg}")
 
     row = df[df["hour"] == target_hour]
     col = "국내선_혼잡도" if terminal == "국내선" else "국제선_혼잡도"
