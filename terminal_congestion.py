@@ -242,8 +242,8 @@ def build_terminal_hourly_df(target_date):
             df_result.at[idx, "국내선_편수"] = dom_cnt
             df_result.at[idx, "국제선_편수"] = intl_cnt
 
-            dom_score = min(100, 25 + dom_cnt * 11 + dom_delay * 8)
-            intl_score = min(100, 30 + intl_cnt * 13 + intl_delay * 10)
+            dom_score = min(100, 15 + dom_cnt * 7 + dom_delay * 6)
+            intl_score = min(100, 15 + intl_cnt * 6 + intl_delay * 6)
             df_result.at[idx, "국내선_혼잡도"] = dom_score
             df_result.at[idx, "국제선_혼잡도"] = intl_score
 
