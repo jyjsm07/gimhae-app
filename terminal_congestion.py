@@ -1,5 +1,6 @@
 import os
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import urllib3
 import xml.etree.ElementTree as ET
@@ -27,93 +28,183 @@ def get_api_key():
     return os.getenv("AIRPORT_KEY", "").strip()
 
 
-def fetch_gimhae_realtime():
+def calc_delay(std, etd, rmk):
+    delay_min = 0
+    if len(std) == 4 and len(etd) == 4 and std.isdigit() and etd.isdigit():
+        s_m = int(std[:2]) * 60 + int(std[2:])
+        e_m = int(etd[:2]) * 60 + int(etd[2:])
+        diff = e_m - s_m
+        if diff < -720:
+            diff += 1440
+        delay_min = max(0, diff)
+    is_delayed = (delay_min >= 15) or ("지연" in rmk)
+    return delay_min, is_delayed
+
+
+def parse_info_xml(xml_text):
+    rows = []
+    try:
+        root = ET.fromstring(xml_text)
+    except Exception:
+        return rows, 0, 0
+
+    total_text = (root.findtext(".//totalCount") or "0").strip()
+    total_count = int(total_text) if total_text.isdigit() else 0
+    items = root.findall(".//item")
+
+    for item in items:
+        airport = (item.findtext("airport") or "").strip()
+        boarding = (item.findtext("boardingKor") or "").strip()
+        io = (item.findtext("io") or "").strip()
+        if (airport == "PUS" or "김해" in boarding or "부산" in boarding) and io == "O":
+            std = (item.findtext("std") or "").strip()
+            etd = (item.findtext("etd") or "").strip()
+            line = (item.findtext("line") or "국내").strip()
+            rmk = (item.findtext("rmkKor") or "").strip()
+            airline = (item.findtext("airlineKorean") or "").strip()
+            fln = (item.findtext("airFln") or "").strip()
+            dest = (item.findtext("arrivedKor") or "").strip()
+
+            hour = int(std[:2]) if len(std) >= 2 and std[:2].isdigit() else -1
+            delay_min, is_delayed = calc_delay(std, etd, rmk)
+
+            if 0 <= hour <= 23:
+                rows.append({
+                    "hour": hour,
+                    "구분": line,
+                    "편명": fln,
+                    "항공사": airline,
+                    "목적지": dest,
+                    "예정시각": f"{std[:2]}:{std[2:]}" if len(std) == 4 else std,
+                    "변경시각": f"{etd[:2]}:{etd[2:]}" if len(etd) == 4 else etd,
+                    "지연분": delay_min,
+                    "지연여부": is_delayed,
+                    "상태": rmk if rmk else "정상"
+                })
+    return rows, total_count, len(items)
+
+
+def parse_depart_xml(xml_text, target_yyyymmdd):
+    rows = []
+    try:
+        root = ET.fromstring(xml_text)
+    except Exception:
+        return rows
+
+    for item in root.findall(".//item"):
+        dep_code = (item.findtext("depAirportCode") or "").strip()
+        dep_name = (item.findtext("depAirport") or "").strip()
+        sday = (item.findtext("searchday") or "").strip()
+        if (dep_code == "PUS" or "김해" in dep_name or "부산" in dep_name) and (not sday or sday == target_yyyymmdd):
+            sched = (item.findtext("scheduledatetime") or "").strip()
+            est = (item.findtext("estimateddatetime") or "").strip()
+            std = sched[8:12] if len(sched) >= 12 else ""
+            etd = est[8:12] if len(est) >= 12 else ""
+            line = (item.findtext("line") or "국내").strip()
+            rmk = (item.findtext("rmkKor") or "").strip()
+            airline = (item.findtext("airline") or "").strip()
+            fln = (item.findtext("flightid") or "").strip()
+            dest = (item.findtext("arrAirport") or "").strip()
+
+            hour = int(std[:2]) if len(std) >= 2 and std[:2].isdigit() else -1
+            delay_min, is_delayed = calc_delay(std, etd, rmk)
+
+            if 0 <= hour <= 23:
+                rows.append({
+                    "hour": hour,
+                    "구분": line,
+                    "편명": fln,
+                    "항공사": airline,
+                    "목적지": dest,
+                    "예정시각": f"{std[:2]}:{std[2:]}" if len(std) == 4 else std,
+                    "변경시각": f"{etd[:2]}:{etd[2:]}" if len(etd) == 4 else etd,
+                    "지연분": delay_min,
+                    "지연여부": is_delayed,
+                    "상태": rmk if rmk else "정상"
+                })
+    return rows
+
+
+def request_xml(url, params):
+    try:
+        res = requests.get(
+            url,
+            params=params,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=10,
+            verify=False,
+        )
+        if res.status_code == 200:
+            return res.text
+    except Exception:
+        pass
+    return ""
+
+
+def fetch_gimhae_realtime(target_date):
+    cache_key = target_date.strftime("%Y%m%d")
     now_ts = datetime.datetime.now(KST).timestamp()
-    cached = st.session_state.get("gimhae_live_cache")
+    cache_dict = st.session_state.setdefault("gimhae_live_cache_v2", {})
+    cached = cache_dict.get(cache_key)
     if cached and (now_ts - cached["ts"] < 600) and not cached["df"].empty:
-        return cached["df"], ""
+        return cached["df"]
 
     api_key = get_api_key()
     if not api_key:
-        return pd.DataFrame(), "Secrets에 AIRPORT_KEY가 설정되지 않았습니다."
+        return pd.DataFrame()
 
-    url = "https://apis.data.go.kr/B551178/flight-status/info"
-    headers = {"User-Agent": "Mozilla/5.0"}
+    today = get_today_kst()
+    diff_days = (target_date - today).days
     rows = []
 
-    try:
-        for page in range(1, 5):
-            params = {
-                "serviceKey": api_key,
-                "pageNo": page,
-                "numOfRows": 500,
-            }
-            res = requests.get(url, params=params, headers=headers, timeout=15, verify=False)
-            if res.status_code != 200:
-                return pd.DataFrame(), f"API 응답 코드 오류: {res.status_code}"
+    if target_date == today:
+        info_url = "https://apis.data.go.kr/B551178/flight-status/info"
+        for extra_params in [
+            {"schAirCode": "PUS", "schIOType": "O", "numOfRows": 1000, "pageNo": 1},
+            {"airport": "PUS", "io": "O", "numOfRows": 1000, "pageNo": 1},
+        ]:
+            params = {"serviceKey": api_key, **extra_params}
+            text = request_xml(info_url, params)
+            if text:
+                parsed, total_count, item_cnt = parse_info_xml(text)
+                if parsed:
+                    rows = parsed
+                    break
 
-            root = ET.fromstring(res.text)
-            result_code = (root.findtext(".//resultCode") or "").strip()
-            if result_code and result_code != "00":
-                msg = (root.findtext(".//resultMsg") or "").strip()
-                return pd.DataFrame(), f"API 오류 ({result_code}): {msg}"
+        if not rows:
+            first_text = request_xml(info_url, {"serviceKey": api_key, "pageNo": 1, "numOfRows": 100})
+            if first_text:
+                first_rows, total_count, item_cnt = parse_info_xml(first_text)
+                rows.extend(first_rows)
+                if item_cnt > 0 and total_count > item_cnt:
+                    max_pages = min(20, (total_count + item_cnt - 1) // item_cnt)
+                    def fetch_page(p):
+                        t = request_xml(info_url, {"serviceKey": api_key, "pageNo": p, "numOfRows": item_cnt})
+                        r, _, _ = parse_info_xml(t) if t else ([], 0, 0)
+                        return r
+                    with ThreadPoolExecutor(max_workers=6) as ex:
+                        for page_rows in ex.map(fetch_page, range(2, max_pages + 1)):
+                            rows.extend(page_rows)
 
-            items = root.findall(".//item")
-            if not items:
-                break
+    if not rows and -3 <= diff_days <= 6:
+        depart_url = "https://apis.data.go.kr/B551178/flight-status/depart"
+        for extra_params in [
+            {"depAirportCode": "PUS", "searchday": cache_key, "numOfRows": 1000, "pageNo": 1},
+            {"schAirCode": "PUS", "searchday": cache_key, "numOfRows": 1000, "pageNo": 1},
+        ]:
+            params = {"serviceKey": api_key, **extra_params}
+            text = request_xml(depart_url, params)
+            if text:
+                parsed = parse_depart_xml(text, cache_key)
+                if parsed:
+                    rows = parsed
+                    break
 
-            for item in items:
-                airport = (item.findtext("airport") or "").strip()
-                boarding = (item.findtext("boardingKor") or "").strip()
-                io = (item.findtext("io") or "").strip()
-                if (airport == "PUS" or "김해" in boarding) and io == "O":
-                    std = (item.findtext("std") or "").strip()
-                    etd = (item.findtext("etd") or "").strip()
-                    line = (item.findtext("line") or "국내").strip()
-                    rmk = (item.findtext("rmkKor") or "").strip()
-                    airline = (item.findtext("airlineKorean") or "").strip()
-                    fln = (item.findtext("airFln") or "").strip()
-                    dest = (item.findtext("arrivedKor") or "").strip()
-
-                    hour = int(std[:2]) if len(std) >= 2 and std[:2].isdigit() else -1
-
-                    delay_min = 0
-                    if len(std) == 4 and len(etd) == 4 and std.isdigit() and etd.isdigit():
-                        s_m = int(std[:2]) * 60 + int(std[2:])
-                        e_m = int(etd[:2]) * 60 + int(etd[2:])
-                        diff = e_m - s_m
-                        if diff < -720:
-                            diff += 1440
-                        delay_min = max(0, diff)
-
-                    is_delayed = (delay_min >= 15) or ("지연" in rmk)
-
-                    if 0 <= hour <= 23:
-                        rows.append({
-                            "hour": hour,
-                            "구분": line,
-                            "편명": fln,
-                            "항공사": airline,
-                            "목적지": dest,
-                            "예정시각": f"{std[:2]}:{std[2:]}" if len(std) == 4 else std,
-                            "변경시각": f"{etd[:2]}:{etd[2:]}" if len(etd) == 4 else etd,
-                            "지연분": delay_min,
-                            "지연여부": is_delayed,
-                            "상태": rmk if rmk else "정상"
-                        })
-
-            total_text = (root.findtext(".//totalCount") or "0").strip()
-            total_count = int(total_text) if total_text.isdigit() else 0
-            if page * 500 >= total_count:
-                break
-
-        df = pd.DataFrame(rows)
-        if not df.empty:
-            st.session_state["gimhae_live_cache"] = {"ts": now_ts, "df": df}
-            return df, ""
-        return pd.DataFrame(), "김해공항(PUS) 출발편 데이터가 0건으로 조회되었습니다."
-    except Exception as e:
-        return pd.DataFrame(), f"연결 예외: {type(e).__name__}"
+    df = pd.DataFrame(rows).drop_duplicates(subset=["편명", "예정시각"]) if rows else pd.DataFrame()
+    if not df.empty:
+        df = df.sort_values(by=["hour", "예정시각"]).reset_index(drop=True)
+        cache_dict[cache_key] = {"ts": now_ts, "df": df}
+    return df
 
 
 def build_terminal_hourly_df(target_date):
@@ -133,11 +224,7 @@ def build_terminal_hourly_df(target_date):
         "국제선_편수": [0] * len(hours),
     })
 
-    if target_date == get_today_kst():
-        realtime_df, err_msg = fetch_gimhae_realtime()
-    else:
-        realtime_df, err_msg = pd.DataFrame(), ""
-
+    realtime_df = fetch_gimhae_realtime(target_date)
     is_live = not realtime_df.empty
 
     if is_live:
@@ -160,7 +247,7 @@ def build_terminal_hourly_df(target_date):
             df_result.at[idx, "국내선_혼잡도"] = dom_score
             df_result.at[idx, "국제선_혼잡도"] = intl_score
 
-    return df_result, realtime_df, is_live, err_msg
+    return df_result, realtime_df, is_live
 
 
 def classify_congestion(score):
@@ -175,7 +262,7 @@ def classify_congestion(score):
 
 
 def get_extra_minutes(target_date, target_hour, terminal):
-    df, _, _, _ = build_terminal_hourly_df(target_date)
+    df, _, _ = build_terminal_hourly_df(target_date)
     col = "국내선_혼잡도" if terminal == "국내선" else "국제선_혼잡도"
 
     row = df[df["hour"] == target_hour]
@@ -191,15 +278,13 @@ def get_extra_minutes(target_date, target_hour, terminal):
 def show_tab(target_date, target_hour, terminal):
     st.subheader("🏢 김해공항 터미널별(국내선 · 국제선) 혼잡도 분석")
 
-    df, realtime_df, is_live, err_msg = build_terminal_hourly_df(target_date)
+    df, realtime_df, is_live = build_terminal_hourly_df(target_date)
     extra_min, status, detail = get_extra_minutes(target_date, target_hour, terminal)
 
     if is_live:
-        st.success(f"📡 **실시간 데이터 연동 중:** 오늘 김해공항 출발 항공편 총 **{len(realtime_df)}편**의 실제 운항·지연 데이터를 반영했습니다.")
+        st.success(f"📡 **실시간 데이터 연동 중:** {target_date.strftime('%Y-%m-%d')} 김해공항 출발 항공편 총 **{len(realtime_df)}편**의 실제 운항·지연 데이터를 반영했습니다.")
     else:
         st.info(f"📅 **예약일 패턴 예측 모드:** {target_date.strftime('%Y-%m-%d')}({['월','화','수','목','금','토','일'][target_date.weekday()]}요일) 시간대별 김해공항 혼잡 패턴을 반영했습니다.")
-        if err_msg:
-            st.caption(f"실시간 연동 참고: {err_msg}")
 
     row = df[df["hour"] == target_hour]
     col = "국내선_혼잡도" if terminal == "국내선" else "국제선_혼잡도"
