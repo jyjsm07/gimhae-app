@@ -261,6 +261,17 @@ def classify_congestion(score):
         return "🟢 원활", 0, 10
 
 
+def get_bar_color(score):
+    if score >= 85:
+        return "#E74C3C"
+    elif score >= 65:
+        return "#F39C12"
+    elif score >= 40:
+        return "#F1C40F"
+    else:
+        return "#2ECC71"
+
+
 def get_extra_minutes(target_date, target_hour, terminal):
     df, _, _ = build_terminal_hourly_df(target_date)
     col = "국내선_혼잡도" if terminal == "국내선" else "국제선_혼잡도"
@@ -276,7 +287,7 @@ def get_extra_minutes(target_date, target_hour, terminal):
 
 
 def show_tab(target_date, target_hour, terminal):
-    st.subheader("🏢 김해공항 터미널별(국내선 · 국제선) 혼잡도 분석")
+    st.subheader(f"🏢 김해공항 {terminal} 터미널 혼잡도 분석")
 
     df, realtime_df, is_live = build_terminal_hourly_df(target_date)
     extra_min, status, detail = get_extra_minutes(target_date, target_hour, terminal)
@@ -296,26 +307,35 @@ def show_tab(target_date, target_hour, terminal):
     c2.metric("예상 수속·보안검색 대기", f"약 {wait_min}분")
     c3.metric("권장 도착 가산 시간", f"+{extra_min}분")
 
+    bar_colors = [get_bar_color(s) for s in df[col]]
+    line_widths = [3 if h == target_hour else 0 for h in df["hour"]]
+    line_colors = ["#111111" if h == target_hour else "rgba(0,0,0,0)" for h in df["hour"]]
+
     fig = go.Figure()
     fig.add_trace(go.Bar(
-        x=df["hour"], y=df["국내선_혼잡도"],
-        name="국내선 터미널", marker_color="#4A90E2"
-    ))
-    fig.add_trace(go.Bar(
-        x=df["hour"], y=df["국제선_혼잡도"],
-        name="국제선 터미널", marker_color="#F5A623"
+        x=df["hour"],
+        y=df[col],
+        text=df[col],
+        textposition="outside",
+        marker=dict(
+            color=bar_colors,
+            line=dict(color=line_colors, width=line_widths)
+        ),
+        showlegend=False
     ))
 
     if 6 <= target_hour <= 22:
         fig.add_vline(
             x=target_hour,
-            line_width=3, line_dash="dash", line_color="red",
+            line_width=2,
+            line_dash="dash",
+            line_color="#222222",
             annotation_text=f"내 출발({target_hour:02d}시)",
             annotation_position="top right"
         )
 
     fig.update_layout(
-        title="김해공항 시간대별 국내선 · 국제선 터미널 혼잡도 비교",
+        title=f"김해공항 {terminal} 터미널 시간대별 혼잡도 (🟢원활 · 🟡보통 · 🟠혼잡 · 🔴매우혼잡)",
         xaxis_title="출발 시간대",
         yaxis_title="혼잡도 지수 (0~100)",
         xaxis=dict(
@@ -323,8 +343,8 @@ def show_tab(target_date, target_hour, terminal):
             tickvals=df["hour"],
             ticktext=df["시간대"]
         ),
-        barmode="group",
-        height=380
+        yaxis=dict(range=[0, 120]),
+        height=400
     )
     st.plotly_chart(fig, use_container_width=True)
 
