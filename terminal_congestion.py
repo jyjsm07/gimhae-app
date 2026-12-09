@@ -9,6 +9,12 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+KST = datetime.timezone(datetime.timedelta(hours=9))
+
+
+def get_today_kst():
+    return datetime.datetime.now(KST).date()
+
 
 def get_api_key():
     try:
@@ -26,57 +32,68 @@ def fetch_gimhae_realtime():
         return pd.DataFrame()
 
     url = "https://apis.data.go.kr/B551178/flight-status/info"
-    params = {
-        "serviceKey": api_key,
-        "pageNo": 1,
-        "numOfRows": 2500,
-    }
+    rows = []
 
     try:
-        res = requests.get(url, params=params, timeout=8)
-        if res.status_code != 200:
-            return pd.DataFrame()
+        for page in range(1, 4):
+            params = {
+                "serviceKey": api_key,
+                "pageNo": page,
+                "numOfRows": 1000,
+            }
+            res = requests.get(url, params=params, timeout=15)
+            if res.status_code != 200:
+                break
 
-        root = ET.fromstring(res.text)
-        rows = []
-        for item in root.findall(".//item"):
-            airport = item.findtext("airport", "")
-            io = item.findtext("io", "")
-            if airport == "PUS" and io == "O":
-                std = item.findtext("std", "")
-                etd = item.findtext("etd", "")
-                line = item.findtext("line", "국내")
-                rmk = item.findtext("rmkKor", "")
-                airline = item.findtext("airlineKorean", "")
-                fln = item.findtext("airFln", "")
-                dest = item.findtext("arrivedKor", "")
+            root = ET.fromstring(res.text)
+            items = root.findall(".//item")
+            if not items:
+                break
 
-                hour = int(std[:2]) if len(std) >= 2 and std[:2].isdigit() else -1
+            for item in items:
+                airport = item.findtext("airport", "")
+                io = item.findtext("io", "")
+                if airport == "PUS" and io == "O":
+                    std = item.findtext("std", "")
+                    etd = item.findtext("etd", "")
+                    line = item.findtext("line", "국내")
+                    rmk = item.findtext("rmkKor", "")
+                    airline = item.findtext("airlineKorean", "")
+                    fln = item.findtext("airFln", "")
+                    dest = item.findtext("arrivedKor", "")
 
-                delay_min = 0
-                if len(std) == 4 and len(etd) == 4 and std.isdigit() and etd.isdigit():
-                    s_m = int(std[:2]) * 60 + int(std[2:])
-                    e_m = int(etd[:2]) * 60 + int(etd[2:])
-                    diff = e_m - s_m
-                    if diff < -720:
-                        diff += 1440
-                    delay_min = max(0, diff)
+                    hour = int(std[:2]) if len(std) >= 2 and std[:2].isdigit() else -1
 
-                is_delayed = (delay_min >= 15) or ("지연" in rmk)
+                    delay_min = 0
+                    if len(std) == 4 and len(etd) == 4 and std.isdigit() and etd.isdigit():
+                        s_m = int(std[:2]) * 60 + int(std[2:])
+                        e_m = int(etd[:2]) * 60 + int(etd[2:])
+                        diff = e_m - s_m
+                        if diff < -720:
+                            diff += 1440
+                        delay_min = max(0, diff)
 
-                if 0 <= hour <= 23:
-                    rows.append({
-                        "hour": hour,
-                        "구분": line,
-                        "편명": fln,
-                        "항공사": airline,
-                        "목적지": dest,
-                        "예정시각": f"{std[:2]}:{std[2:]}" if len(std) == 4 else std,
-                        "변경시각": f"{etd[:2]}:{etd[2:]}" if len(etd) == 4 else etd,
-                        "지연분": delay_min,
-                        "지연여부": is_delayed,
-                        "상태": rmk if rmk else "정상"
-                    })
+                    is_delayed = (delay_min >= 15) or ("지연" in rmk)
+
+                    if 0 <= hour <= 23:
+                        rows.append({
+                            "hour": hour,
+                            "구분": line,
+                            "편명": fln,
+                            "항공사": airline,
+                            "목적지": dest,
+                            "예정시각": f"{std[:2]}:{std[2:]}" if len(std) == 4 else std,
+                            "변경시각": f"{etd[:2]}:{etd[2:]}" if len(etd) == 4 else etd,
+                            "지연분": delay_min,
+                            "지연여부": is_delayed,
+                            "상태": rmk if rmk else "정상"
+                        })
+
+            total_text = root.findtext(".//totalCount", "0")
+            total_count = int(total_text) if total_text.isdigit() else 0
+            if page * 1000 >= total_count:
+                break
+
         return pd.DataFrame(rows)
     except Exception:
         return pd.DataFrame()
@@ -99,7 +116,7 @@ def build_terminal_hourly_df(target_date):
         "국제선_편수": [0] * len(hours),
     })
 
-    realtime_df = fetch_gimhae_realtime() if target_date == datetime.date.today() else pd.DataFrame()
+    realtime_df = fetch_gimhae_realtime() if target_date == get_today_kst() else pd.DataFrame()
     is_live = not realtime_df.empty
 
     if is_live:
@@ -173,17 +190,17 @@ def show_tab(target_date, target_hour, terminal):
 
     fig = go.Figure()
     fig.add_trace(go.Bar(
-        x=df["시간대"], y=df["국내선_혼잡도"],
+        x=df["hour"], y=df["국내선_혼잡도"],
         name="국내선 터미널", marker_color="#4A90E2"
     ))
     fig.add_trace(go.Bar(
-        x=df["시간대"], y=df["국제선_혼잡도"],
+        x=df["hour"], y=df["국제선_혼잡도"],
         name="국제선 터미널", marker_color="#F5A623"
     ))
 
     if 6 <= target_hour <= 22:
         fig.add_vline(
-            x=f"{target_hour:02d}시",
+            x=target_hour,
             line_width=3, line_dash="dash", line_color="red",
             annotation_text=f"내 출발({target_hour:02d}시)",
             annotation_position="top right"
@@ -193,6 +210,11 @@ def show_tab(target_date, target_hour, terminal):
         title="김해공항 시간대별 국내선 · 국제선 터미널 혼잡도 비교",
         xaxis_title="출발 시간대",
         yaxis_title="혼잡도 지수 (0~100)",
+        xaxis=dict(
+            tickmode="array",
+            tickvals=df["hour"],
+            ticktext=df["시간대"]
+        ),
         barmode="group",
         height=380
     )
@@ -215,7 +237,7 @@ def show_tab(target_date, target_hour, terminal):
 if __name__ == "__main__":
     st.set_page_config(page_title="김해공항 터미널 혼잡도", layout="wide")
     st.sidebar.header("✈️ 항공편 조건 입력")
-    d = st.sidebar.date_input("출발 날짜", datetime.date.today())
+    d = st.sidebar.date_input("출발 날짜", get_today_kst())
     t = st.sidebar.time_input("출발 시각", datetime.time(8, 30))
     term = st.sidebar.radio("터미널", ["국내선", "국제선"])
     show_tab(d, t.hour, term)
