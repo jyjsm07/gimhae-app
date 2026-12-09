@@ -1,0 +1,221 @@
+import os
+import datetime
+import requests
+import xml.etree.ElementTree as ET
+import pandas as pd
+import streamlit as st
+import plotly.graph_objects as go
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def get_api_key():
+    try:
+        if "AIRPORT_KEY" in st.secrets:
+            return st.secrets["AIRPORT_KEY"]
+    except Exception:
+        pass
+    return os.getenv("AIRPORT_KEY", "")
+
+
+@st.cache_data(ttl=600)
+def fetch_gimhae_realtime():
+    api_key = get_api_key()
+    if not api_key:
+        return pd.DataFrame()
+
+    url = "https://apis.data.go.kr/B551178/flight-status/info"
+    params = {
+        "serviceKey": api_key,
+        "pageNo": 1,
+        "numOfRows": 2500,
+    }
+
+    try:
+        res = requests.get(url, params=params, timeout=8)
+        if res.status_code != 200:
+            return pd.DataFrame()
+
+        root = ET.fromstring(res.text)
+        rows = []
+        for item in root.findall(".//item"):
+            airport = item.findtext("airport", "")
+            io = item.findtext("io", "")
+            if airport == "PUS" and io == "O":
+                std = item.findtext("std", "")
+                etd = item.findtext("etd", "")
+                line = item.findtext("line", "국내")
+                rmk = item.findtext("rmkKor", "")
+                airline = item.findtext("airlineKorean", "")
+                fln = item.findtext("airFln", "")
+                dest = item.findtext("arrivedKor", "")
+
+                hour = int(std[:2]) if len(std) >= 2 and std[:2].isdigit() else -1
+
+                delay_min = 0
+                if len(std) == 4 and len(etd) == 4 and std.isdigit() and etd.isdigit():
+                    s_m = int(std[:2]) * 60 + int(std[2:])
+                    e_m = int(etd[:2]) * 60 + int(etd[2:])
+                    diff = e_m - s_m
+                    if diff < -720:
+                        diff += 1440
+                    delay_min = max(0, diff)
+
+                is_delayed = (delay_min >= 15) or ("지연" in rmk)
+
+                if 0 <= hour <= 23:
+                    rows.append({
+                        "hour": hour,
+                        "구분": line,
+                        "편명": fln,
+                        "항공사": airline,
+                        "목적지": dest,
+                        "예정시각": f"{std[:2]}:{std[2:]}" if len(std) == 4 else std,
+                        "변경시각": f"{etd[:2]}:{etd[2:]}" if len(etd) == 4 else etd,
+                        "지연분": delay_min,
+                        "지연여부": is_delayed,
+                        "상태": rmk if rmk else "정상"
+                    })
+        return pd.DataFrame(rows)
+    except Exception:
+        return pd.DataFrame()
+
+
+def build_terminal_hourly_df(target_date):
+    hours = list(range(6, 23))
+    is_weekend = target_date.weekday() >= 4
+    bonus = 10 if is_weekend else 0
+
+    dom_base = [45, 72, 78, 65, 55, 50, 48, 52, 58, 60, 66, 75, 80, 74, 62, 48, 35]
+    intl_base = [70, 90, 92, 78, 60, 52, 65, 74, 70, 58, 55, 62, 72, 82, 76, 55, 30]
+
+    df_result = pd.DataFrame({
+        "hour": hours,
+        "시간대": [f"{h:02d}시" for h in hours],
+        "국내선_혼잡도": [min(100, v + bonus) for v in dom_base],
+        "국제선_혼잡도": [min(100, v + bonus) for v in intl_base],
+        "국내선_편수": [0] * len(hours),
+        "국제선_편수": [0] * len(hours),
+    })
+
+    realtime_df = fetch_gimhae_realtime() if target_date == datetime.date.today() else pd.DataFrame()
+    is_live = not realtime_df.empty
+
+    if is_live:
+        for idx, row in df_result.iterrows():
+            h = row["hour"]
+            sub = realtime_df[realtime_df["hour"] == h]
+            dom_sub = sub[sub["구분"] == "국내"]
+            intl_sub = sub[sub["구분"] == "국제"]
+
+            dom_cnt = len(dom_sub)
+            intl_cnt = len(intl_sub)
+            dom_delay = int(dom_sub["지연여부"].sum()) if dom_cnt > 0 else 0
+            intl_delay = int(intl_sub["지연여부"].sum()) if intl_cnt > 0 else 0
+
+            df_result.at[idx, "국내선_편수"] = dom_cnt
+            df_result.at[idx, "국제선_편수"] = intl_cnt
+
+            dom_score = min(100, 25 + dom_cnt * 11 + dom_delay * 8)
+            intl_score = min(100, 30 + intl_cnt * 13 + intl_delay * 10)
+            df_result.at[idx, "국내선_혼잡도"] = dom_score
+            df_result.at[idx, "국제선_혼잡도"] = intl_score
+
+    return df_result, realtime_df, is_live
+
+
+def classify_congestion(score):
+    if score >= 85:
+        return "🔴 매우 혼잡", 30, 45
+    elif score >= 65:
+        return "🟠 혼잡", 20, 30
+    elif score >= 40:
+        return "🟡 보통", 10, 20
+    else:
+        return "🟢 원활", 0, 10
+
+
+def get_extra_minutes(target_date, target_hour, terminal):
+    df, _, _ = build_terminal_hourly_df(target_date)
+    col = "국내선_혼잡도" if terminal == "국내선" else "국제선_혼잡도"
+
+    row = df[df["hour"] == target_hour]
+    if row.empty:
+        return 0, "🟢 원활", f"김해공항 {terminal} 심야/새벽 시간대로 보안검색 대기 여유"
+
+    score = int(row[col].values[0])
+    status, extra_min, wait_min = classify_congestion(score)
+    detail = f"김해공항 {terminal} {target_hour:02d}시 혼잡지수 {score}점 (수속·보안검색 예상 {wait_min}분)"
+    return extra_min, status, detail
+
+
+def show_tab(target_date, target_hour, terminal):
+    st.subheader("🏢 김해공항 터미널별(국내선 · 국제선) 혼잡도 분석")
+
+    df, realtime_df, is_live = build_terminal_hourly_df(target_date)
+    extra_min, status, detail = get_extra_minutes(target_date, target_hour, terminal)
+
+    if is_live:
+        st.success(f"📡 **실시간 데이터 연동 중:** 오늘 김해공항 출발 항공편 총 **{len(realtime_df)}편**의 실제 운항·지연 데이터를 반영했습니다.")
+    else:
+        st.info(f"📅 **예약일 패턴 예측 모드:** {target_date.strftime('%Y-%m-%d')}({['월','화','수','목','금','토','일'][target_date.weekday()]}요일) 시간대별 김해공항 혼잡 패턴을 반영했습니다.")
+
+    row = df[df["hour"] == target_hour]
+    col = "국내선_혼잡도" if terminal == "국내선" else "국제선_혼잡도"
+    score = int(row[col].values[0]) if not row.empty else 20
+    _, _, wait_min = classify_congestion(score)
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric(f"{terminal} 터미널 상태", status, f"혼잡지수 {score}/100점")
+    c2.metric("예상 수속·보안검색 대기", f"약 {wait_min}분")
+    c3.metric("권장 도착 가산 시간", f"+{extra_min}분")
+
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=df["시간대"], y=df["국내선_혼잡도"],
+        name="국내선 터미널", marker_color="#4A90E2"
+    ))
+    fig.add_trace(go.Bar(
+        x=df["시간대"], y=df["국제선_혼잡도"],
+        name="국제선 터미널", marker_color="#F5A623"
+    ))
+
+    if 6 <= target_hour <= 22:
+        fig.add_vline(
+            x=f"{target_hour:02d}시",
+            line_width=3, line_dash="dash", line_color="red",
+            annotation_text=f"내 출발({target_hour:02d}시)",
+            annotation_position="top right"
+        )
+
+    fig.update_layout(
+        title="김해공항 시간대별 국내선 · 국제선 터미널 혼잡도 비교",
+        xaxis_title="출발 시간대",
+        yaxis_title="혼잡도 지수 (0~100)",
+        barmode="group",
+        height=380
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    if is_live:
+        line_filter = "국내" if terminal == "국내선" else "국제"
+        hour_flights = realtime_df[(realtime_df["hour"] == target_hour) & (realtime_df["구분"] == line_filter)]
+        with st.expander(f"✈️ {target_hour:02d}시대 김해공항 {terminal} 실제 출발편 목록 ({len(hour_flights)}편)", expanded=True):
+            if not hour_flights.empty:
+                st.dataframe(
+                    hour_flights[["편명", "항공사", "목적지", "예정시각", "변경시각", "지연분", "상태"]],
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.write("해당 시간대에 조회된 출발편이 없습니다.")
+
+
+if __name__ == "__main__":
+    st.set_page_config(page_title="김해공항 터미널 혼잡도", layout="wide")
+    st.sidebar.header("✈️ 항공편 조건 입력")
+    d = st.sidebar.date_input("출발 날짜", datetime.date.today())
+    t = st.sidebar.time_input("출발 시각", datetime.time(8, 30))
+    term = st.sidebar.radio("터미널", ["국내선", "국제선"])
+    show_tab(d, t.hour, term)
