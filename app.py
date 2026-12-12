@@ -21,7 +21,7 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# 하늘 테마 배경 + 가독성 카드 CSS
+# 하늘 테마 배경 + 가독성 카드 CSS + 가산 시간 배지 빨간색 커스텀
 sky_bg_css = """
 <style>
 .stApp {
@@ -45,6 +45,17 @@ sky_bg_css = """
     border-radius: 16px;
     margin-bottom: 12px;
     box-shadow: 0 6px 18px rgba(37, 99, 235, 0.25);
+}
+/* [수정 1] st.metric의 가산 시간 배지(delta)를 빨간색으로 변경 */
+[data-testid="stMetricDelta"] {
+    background-color: #FEE2E2 !important;
+    color: #DC2626 !important;
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+[data-testid="stMetricDelta"] svg {
+    fill: #DC2626 !important;
+    color: #DC2626 !important;
 }
 </style>
 """
@@ -115,19 +126,22 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-# 클릭 시 펼쳐지는 시간 계산 기준 안내
+# [수정 2] 문장 앞 점(불릿) 제거
 with st.expander("⏱️ 시간 계산 기준"):
     st.markdown("""
-- **기본 권장 시간:** 국내선 **60분** / 국제선 **120분**
-- **위탁 수하물(짐 부치기):** 체크 시 **+15분** 추가 (미체크 시 0분)
-- **① 3개년 동월·동일 승객 추이 (과거 데이터 기반):**
-  - 해당 시간대 평균 승객 **1,000명 미만**(원활): **+0분**
-  - **1,000명 이상**(보통): **+5분** / **2,000명 이상**(혼잡): **+15분** / **3,000명 이상**(매우 혼잡): **+25분**
-- **② 터미널 절차·운항 혼잡도 (실시간 항공편 및 요일 패턴 기반):**
-  - 혼잡지수 **40점 미만**(원활): **+0분** / **40점 이상**(보통): **+10분** / **65점 이상**(혼잡): **+20분** / **85점 이상**(매우 혼잡): **+30분**
-- **③ 공항 주차장 혼잡도 (자차 이용 체크 시 반영, 대중교통은 0분):**
-  - *당일 출발(실시간 주차 점유율 반영):* 50% 미만 **+5분** / 50% 이상 **+10분** / 75% 이상 **+15분** / 90% 이상(만차 임박) **+25분**
-  - *미래 날짜 예약(요일 패턴 반영):* 평일(월-목) **+10분** / 주말(금-일) **+15분**
+**기본 권장 시간:** 국내선 **60분** / 국제선 **120분**  
+**위탁 수하물(짐 부치기):** 체크 시 **+15분** 추가 (미체크 시 0분)  
+
+**① 3개년 동월·동일 승객 추이 (과거 데이터 기반):**  
+    해당 시간대 평균 승객 **1,000명 미만**(원활): **+0분**  
+    **1,000명 이상**(보통): **+5분** / **2,000명 이상**(혼잡): **+15분** / **3,000명 이상**(매우 혼잡): **+25분**  
+
+**② 터미널 절차·운항 혼잡도 (실시간 항공편 및 요일 패턴 기반):**  
+    혼잡지수 **40점 미만**(원활): **+0분** / **40점 이상**(보통): **+10분** / **65점 이상**(혼잡): **+20분** / **85점 이상**(매우 혼잡): **+30분**  
+
+**③ 공항 주차장 혼잡도 (자차 이용 체크 시 반영, 대중교통은 0분):**  
+    *당일 출발(실시간 주차 점유율 반영):* 50% 미만 **+5분** / 50% 이상 **+10분** / 75% 이상 **+15분** / 90% 이상(만차 임박) **+25분**  
+    *미래 날짜 예약(요일 패턴 반영):* 평일(월-목) **+10분** / 주말(금-일) **+15분**
     """)
 
 # 3개 파트 핵심 요약 카드
@@ -165,41 +179,43 @@ with tab1:
     cols = st.columns(3)
     for idx, year in enumerate(years):
         with cols[idx]:
-            hourly_df = yearly_results[year]
-            total_pax = int(hourly_df["탑승승객수"].sum())
+            # [수정 3] 각 연도마다 구분해서 보기 편하게 테두리 박스(border=True) 적용
+            with st.container(border=True):
+                hourly_df = yearly_results[year]
+                total_pax = int(hourly_df["탑승승객수"].sum())
 
-            if total_pax > 0:
-                peak_row = hourly_df.loc[hourly_df["탑승승객수"].idxmax()]
-                peak_hour = int(peak_row["시간대"])
-                peak_pax = int(peak_row["탑승승객수"])
+                if total_pax > 0:
+                    peak_row = hourly_df.loc[hourly_df["탑승승객수"].idxmax()]
+                    peak_hour = int(peak_row["시간대"])
+                    peak_pax = int(peak_row["탑승승객수"])
 
-                st.markdown(f"#### 📌 {year}년")
-                m1, m2 = st.columns(2)
-                m1.metric("총 승객 수", f"{total_pax:,}명")
-                m2.metric("최고 혼잡", f"{peak_hour}시 ({peak_pax:,}명)")
+                    st.markdown(f"#### [ {year}년 ]")
+                    m1, m2 = st.columns(2)
+                    m1.metric("총 승객 수", f"{total_pax:,}명")
+                    m2.metric("최고 혼잡", f"{peak_hour}시 ({peak_pax:,}명)")
 
-                fig, ax = plt.subplots(figsize=(5.5, 4.0))
-                colors = [
-                    "#F59E0B" if h == target_hour else ("#FF4B4B" if h == peak_hour else "#4A90E2")
-                    for h in hourly_df["시간대"]
-                ]
-                ax.bar(hourly_df["시간대"], hourly_df["탑승승객수"], color=colors, width=0.75)
-                ax.set_title(f"{year}년 {selected_date.month}월 {selected_date.day}일 (노랑: 내 출발 {target_hour}시)", fontsize=10, fontweight="bold", pad=10)
-                ax.set_xlabel("시간대 (0~23시)", fontsize=9)
-                ax.set_ylabel("탑승승객 수 (명)", fontsize=9)
-                ax.set_xticks(range(0, 24, 2))
-                ax.tick_params(axis="both", labelsize=8)
-                ax.set_ylim(0, y_limit)
-                ax.grid(axis="y", linestyle="--", alpha=0.4)
-                fig.tight_layout()
-                st.pyplot(fig)
-                plt.close(fig)
+                    fig, ax = plt.subplots(figsize=(5.5, 4.0))
+                    colors = [
+                        "#F59E0B" if h == target_hour else ("#FF4B4B" if h == peak_hour else "#4A90E2")
+                        for h in hourly_df["시간대"]
+                    ]
+                    ax.bar(hourly_df["시간대"], hourly_df["탑승승객수"], color=colors, width=0.75)
+                    ax.set_title(f"{year}년 {selected_date.month}월 {selected_date.day}일 (노랑: 내 출발 {target_hour}시)", fontsize=10, fontweight="bold", pad=10)
+                    ax.set_xlabel("시간대 (0~23시)", fontsize=9)
+                    ax.set_ylabel("탑승승객 수 (명)", fontsize=9)
+                    ax.set_xticks(range(0, 24, 2))
+                    ax.tick_params(axis="both", labelsize=8)
+                    ax.set_ylim(0, y_limit)
+                    ax.grid(axis="y", linestyle="--", alpha=0.4)
+                    fig.tight_layout()
+                    st.pyplot(fig)
+                    plt.close(fig)
 
-                with st.expander(f"{year}년 상세 데이터 표"):
-                    st.dataframe(hourly_df, use_container_width=True, height=250)
-            else:
-                st.markdown(f"#### 📌 {year}년")
-                st.info(f"{year}년 해당 날짜의 운항 데이터가 없습니다.")
+                    with st.expander(f"{year}년 상세 데이터 표"):
+                        st.dataframe(hourly_df, use_container_width=True, height=250)
+                else:
+                    st.markdown(f"#### [ {year}년 ]")
+                    st.info(f"{year}년 해당 날짜의 운항 데이터가 없습니다.")
 
 # [탭 2] 조원 1 파트: 터미널 혼잡도
 with tab2:

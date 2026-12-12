@@ -216,7 +216,7 @@ def show_parking_tab():
         st.caption("공공데이터포털 한국공항공사 주차장 혼잡도 및 실시간 주차 현황 Open API 연동")
     with col2:
         if st.button("🔄 주차 현황 새로고침", use_container_width=True):
-            st.cache_data.clear()
+            get_all_parking_data.clear()
             st.rerun()
 
     realtime_records, congestion_map, err = fetch_gimhae_parking()
